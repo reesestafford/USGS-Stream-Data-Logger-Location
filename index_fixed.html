@@ -1,407 +1,501 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Closest USGS Stream Gauge & Hydrograph</title>
 
-<title>Nearby USGS Stream Gauges</title>
+  <!-- Leaflet CSS -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 
-<link
-  rel="stylesheet"
-  href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-/>
+  <style>
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: system-ui, sans-serif;
+    }
 
-<style>
-body{
-    margin:0;
-    font-family:system-ui,sans-serif;
-}
+    #map {
+      height: 100vh;
+      width: 100vw;
+    }
 
-#map{
-    width:100vw;
-    height:100vh;
-}
+    #status {
+      position: absolute;
+      top: 12px;
+      left: 55px;
+      z-index: 1000;
+      background: white;
+      padding: 10px 15px;
+      border-radius: 6px;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.3);
+      font-size: 14px;
+      max-width: calc(100vw - 80px);
+    }
 
-#status{
-    position:absolute;
-    top:12px;
-    left:55px;
-    z-index:1000;
-    background:#fff;
-    padding:10px 15px;
-    border-radius:6px;
-    box-shadow:0 2px 6px rgba(0,0,0,.3);
-    font-size:14px;
-    max-width:400px;
-}
+    .popup-container {
+      width: 320px;
+    }
 
-.popup-container{
-    width:320px;
-}
+    .popup-controls {
+      margin: 8px 0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
 
-.chart-wrap{
-    height:180px;
-    position:relative;
-}
-
-.loading{
-    text-align:center;
-    color:#666;
-    padding:20px;
-}
-</style>
+    .chart-wrap {
+      position: relative;
+      height: 180px;
+      width: 100%;
+    }
+  </style>
 </head>
 
 <body>
 
-<div id="status">Getting location...</div>
+<div id="status">Requesting device location...</div>
 <div id="map"></div>
 
+<!-- Leaflet -->
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+<!-- Chart.js -->
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 
 <script>
 
 const statusEl = document.getElementById('status');
 
-const map = L.map('map').setView([39.8283,-98.5795],4);
+const map = L.map('map').setView([39.8283, -98.5795], 4);
 
-L.tileLayer(
-    "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  attribution: '&copy; OpenStreetMap contributors'
+}).addTo(map);
+
+let activeChart = null;
+
+if ("geolocation" in navigator) {
+  navigator.geolocation.getCurrentPosition(
+    onLocationSuccess,
+    onLocationError,
     {
-        attribution:"© OpenStreetMap contributors"
+      enableHighAccuracy: true,
+      timeout: 15000
     }
-).addTo(map);
-
-const chartRegistry = {};
-
-if (!navigator.geolocation) {
-    statusEl.textContent =
-        "Geolocation is not supported.";
+  );
 } else {
-    navigator.geolocation.getCurrentPosition(
-        findNearestGauge,
-        handleLocationError,
-        {
-            enableHighAccuracy:true,
-            timeout:15000
+  statusEl.textContent = "Geolocation is not supported by your browser.";
+}
+
+function onLocationError(err) {
+  statusEl.textContent =
+    `Location error: ${err.message}. Make sure you are using Live Server.`;
+}
+
+async function onLocationSuccess(position) {
+
+  const userLat = position.coords.latitude;
+  const userLng = position.coords.longitude;
+
+  statusEl.textContent =
+    "Searching for nearby USGS stream gauges...";
+
+  map.setView([userLat, userLng], 11);
+
+  L.circleMarker([userLat, userLng], {
+    radius: 8,
+    fillColor: "#2563eb",
+    color: "#ffffff",
+    weight: 2,
+    fillOpacity: 1
+  })
+  .addTo(map)
+  .bindPopup("<b>You are here</b>");
+
+  const delta = 1.0;
+
+  const bBox = [
+    (userLng - delta).toFixed(4),
+    (userLat - delta).toFixed(4),
+    (userLng + delta).toFixed(4),
+    (userLat + delta).toFixed(4)
+  ].join(',');
+
+  const usgsUrl =
+    `https://waterservices.usgs.gov/nwis/iv/?format=json&bBox=${bBox}&parameterCd=00060&siteStatus=active`;
+
+  try {
+
+    const response = await fetch(usgsUrl);
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+
+    const data = await response.json();
+
+    const timeSeries = data.value.timeSeries;
+
+    if (!timeSeries || timeSeries.length === 0) {
+      statusEl.textContent =
+        "No active stream gauges found nearby.";
+      return;
+    }
+
+    const seen = new Set();
+    const geojsonFeatures = [];
+
+    for (const site of timeSeries) {
+
+      const info = site.sourceInfo;
+      const code = info.siteCode[0].value;
+
+      if (seen.has(code)) continue;
+      seen.add(code);
+
+      const coords = info.geoLocation.geogLocation;
+
+      const vals = site.values[0].value;
+
+      const latest =
+        vals.length ? vals[vals.length - 1] : null;
+
+      const valid =
+        latest && parseFloat(latest.value) > -999;
+
+      const distance = getDistanceMiles(
+        userLat,
+        userLng,
+        coords.latitude,
+        coords.longitude
+      );
+
+      geojsonFeatures.push({
+        type: "Feature",
+        geometry: {
+          type: "Point",
+          coordinates: [
+            coords.longitude,
+            coords.latitude
+          ]
+        },
+        properties: {
+          siteCode: code,
+          siteName: info.siteName,
+          currentFlow: valid
+            ? `${latest.value} cfs`
+            : "N/A",
+          distance: distance
         }
+      });
+    }
+
+    geojsonFeatures.sort(
+      (a, b) =>
+        a.properties.distance -
+        b.properties.distance
     );
-}
 
-function handleLocationError(err){
-    statusEl.textContent =
-        "Unable to get location: " + err.message;
-}
+    const closestSite = geojsonFeatures[0];
 
-async function findNearestGauge(position){
+    statusEl.innerHTML =
+      `Closest Gauge: <b>${closestSite.properties.siteName}</b> (${closestSite.properties.distance.toFixed(1)} mi)`;
 
-    const userLat = position.coords.latitude;
-    const userLng = position.coords.longitude;
+    const geoJsonLayer = L.geoJSON(
+      {
+        type: "FeatureCollection",
+        features: geojsonFeatures
+      },
+      {
+        pointToLayer: (feature, latlng) => {
 
-    map.setView([userLat,userLng],11);
+          const isClosest =
+            feature.properties.siteCode ===
+            closestSite.properties.siteCode;
 
-    L.circleMarker(
-        [userLat,userLng],
-        {
-            radius:8,
-            fillColor:"#2563eb",
-            color:"#fff",
-            weight:2,
-            fillOpacity:1
-        }
-    )
-    .addTo(map)
-    .bindPopup("You are here");
+          return L.circleMarker(latlng, {
+            radius: isClosest ? 10 : 7,
+            fillColor:
+              isClosest
+                ? "#dc2626"
+                : "#0d9488",
+            color: "#ffffff",
+            weight: 2,
+            fillOpacity: 0.9
+          });
+        },
 
-    statusEl.textContent =
-        "Searching nearby USGS gauges...";
+        onEachFeature: (feature, layer) => {
 
-    const delta = 0.5;
+          const props = feature.properties;
 
-    const bbox = [
-        userLng - delta,
-        userLat - delta,
-        userLng + delta,
-        userLat + delta
-    ].join(',');
+          const popupHtml = `
+            <div class="popup-container">
 
-    const url =
-        `https://waterservices.usgs.gov/nwis/iv/?format=json&bBox=${bbox}&parameterCd=00060&siteStatus=active`;
+              <strong>${props.siteName}</strong><br>
 
-    try {
+              <small>
+                Site ID: ${props.siteCode}
+                |
+                Distance: ${props.distance.toFixed(1)} mi
+              </small>
 
-        const response = await fetch(url);
+              <br>
 
-        if (!response.ok)
-            throw new Error(`HTTP ${response.status}`);
+              <div>
+                Latest Flow:
+                <b>${props.currentFlow}</b>
+              </div>
 
-        const data = await response.json();
+              <div class="popup-controls">
+                <label>History:</label>
 
-        const series = data?.value?.timeSeries || [];
+                <select
+                  id="days-${props.siteCode}"
+                  onchange="loadHydrograph('${props.siteCode}', this.value)"
+                >
+                  <option value="7">
+                    Past 7 Days
+                  </option>
 
-        if (!series.length) {
-            statusEl.textContent =
-                "No gauges found nearby.";
-            return;
-        }
+                  <option value="30" selected>
+                    Past 30 Days
+                  </option>
 
-        const seen = new Set();
-        const features = [];
+                  <option value="90">
+                    Past 90 Days
+                  </option>
 
-        for (const site of series) {
+                  <option value="365">
+                    Past 365 Days
+                  </option>
+                </select>
 
-            const info = site.sourceInfo;
-            const code = info.siteCode[0].value;
+              </div>
 
-            if(seen.has(code)) continue;
-            seen.add(code);
+              <div class="chart-wrap">
+                <canvas
+                  id="chart-${props.siteCode}">
+                </canvas>
+              </div>
 
-            const location =
-                info.geoLocation.geogLocation;
+            </div>
+          `;
 
-            const latest =
-                site.values[0].value.at(-1);
+          layer.bindPopup(
+            popupHtml,
+            { maxWidth: 350 }
+          );
 
-            const distance =
-                getDistanceMiles(
-                    userLat,
-                    userLng,
-                    location.latitude,
-                    location.longitude
-                );
+          layer.on('popupopen', () => {
 
-            features.push({
-                type:"Feature",
-                geometry:{
-                    type:"Point",
-                    coordinates:[
-                        location.longitude,
-                        location.latitude
-                    ]
-                },
-                properties:{
-                    code,
-                    siteName:info.siteName,
-                    flow:latest?.value ?? "N/A",
-                    distance
-                }
-            });
-        }
+            const selectEl =
+              document.getElementById(
+                `days-${props.siteCode}`
+              );
 
-        features.sort(
-            (a,b)=>a.properties.distance-b.properties.distance
-        );
+            loadHydrograph(
+              props.siteCode,
+              selectEl
+                ? selectEl.value
+                : 30
+            );
+          });
 
-        const nearest = features[0];
+          layer.on('popupclose', () => {
 
-        statusEl.innerHTML =
-            `<strong>${nearest.properties.siteName}</strong><br>
-            ${nearest.properties.distance.toFixed(1)} miles away`;
-
-        L.geoJSON(
-            {
-                type:"FeatureCollection",
-                features
-            },
-            {
-                pointToLayer(feature,latlng){
-
-                    const closest =
-                        feature.properties.code ===
-                        nearest.properties.code;
-
-                    return L.circleMarker(
-                        latlng,
-                        {
-                            radius:closest ? 10 : 7,
-                            fillColor:
-                                closest ?
-                                "#dc2626" :
-                                "#0d9488",
-                            color:"#fff",
-                            weight:2,
-                            fillOpacity:.9
-                        }
-                    );
-                },
-
-                onEachFeature(feature,layer){
-
-                    const p = feature.properties;
-
-                    layer.bindPopup(`
-                        <div class="popup-container">
-                            <strong>${p.siteName}</strong><br>
-                            Site: ${p.code}<br>
-                            Distance:
-                            ${p.distance.toFixed(1)} mi<br><br>
-
-                            Current Flow:
-                            <b>${p.flow} cfs</b>
-
-                            <br><br>
-
-                            <select
-                                id="days-${p.code}">
-                                <option value="7">
-                                    7 Days
-                                </option>
-                                <option value="30" selected>
-                                    30 Days
-                                </option>
-                                <option value="90">
-                                    90 Days
-                                </option>
-                                <option value="365">
-                                    365 Days
-                                </option>
-                            </select>
-
-                            <div
-                                class="chart-wrap">
-                                <canvas
-                                    id="chart-${p.code}">
-                                </canvas>
-                            </div>
-                        </div>
-                    `);
-
-                    layer.on(
-                        'popupopen',
-                        () => {
-
-                            const select =
-                                document.getElementById(
-                                    `days-${p.code}`
-                                );
-
-                            select.addEventListener(
-                                'change',
-                                e=>loadHydrograph(
-                                    p.code,
-                                    e.target.value
-                                )
-                            );
-
-                            loadHydrograph(
-                                p.code,
-                                30
-                            );
-                        }
-                    );
-                }
+            if (activeChart) {
+              activeChart.destroy();
+              activeChart = null;
             }
-        ).addTo(map);
+          });
+        }
+      }
+    ).addTo(map);
 
-    } catch(error){
+    geoJsonLayer.eachLayer(layer => {
 
-        console.error(error);
+      if (
+        layer.feature.properties.siteCode ===
+        closestSite.properties.siteCode
+      ) {
+        layer.openPopup();
+      }
+    });
 
-        statusEl.textContent =
-            "Failed loading USGS gauges.";
-    }
+  } catch (err) {
+
+    console.error(err);
+
+    statusEl.textContent =
+      "Failed to fetch USGS data.";
+  }
 }
 
-async function loadHydrograph(siteCode,days){
+async function loadHydrograph(siteCode, days) {
 
-    const canvas =
-        document.getElementById(
-            `chart-${siteCode}`
-        );
+  const canvas =
+    document.getElementById(
+      `chart-${siteCode}`
+    );
 
-    if(!canvas) return;
+  if (!canvas) return;
 
-    try {
+  days = parseInt(days, 10);
 
-        const url =
-            `https://waterservices.usgs.gov/nwis/dv/?format=json&sites=${siteCode}&period=P${days}D&parameterCd=00060`;
+  const histUrl =
+    `https://waterservices.usgs.gov/nwis/dv/?format=json&sites=${siteCode}&period=P${days}D&parameterCd=00060`;
 
-        const response = await fetch(url);
+  try {
 
-        const json =
-            await response.json();
+    const res = await fetch(histUrl);
 
-        const values =
-            json.value.timeSeries?.[0]
-            ?.values?.[0]
-            ?.value || [];
-
-        const labels =
-            values.map(
-                v=>v.dateTime.split('T')[0]
-            );
-
-        const data =
-            values.map(
-                v=>Number(v.value)
-            );
-
-        if(chartRegistry[siteCode]){
-            chartRegistry[siteCode].destroy();
-        }
-
-        chartRegistry[siteCode] =
-            new Chart(
-                canvas,
-                {
-                    type:'line',
-
-                    data:{
-                        labels,
-                        datasets:[
-                            {
-                                data,
-                                borderColor:'#2563eb',
-                                fill:false,
-                                pointRadius:0
-                            }
-                        ]
-                    },
-
-                    options:{
-                        responsive:true,
-                        maintainAspectRatio:false,
-                        plugins:{
-                            legend:{
-                                display:false
-                            }
-                        }
-                    }
-                }
-            );
-
-    } catch(error){
-        console.error(error);
+    if (!res.ok) {
+      throw new Error(
+        `HTTP ${res.status}`
+      );
     }
+
+    const json = await res.json();
+
+    const values =
+      (
+        json.value.timeSeries[0]?.values[0]?.value ||
+        []
+      ).filter(
+        v => parseFloat(v.value) > -999
+      );
+
+    const labels =
+      values.map(
+        v => v.dateTime.split('T')[0]
+      );
+
+    const flows =
+      values.map(
+        v => parseFloat(v.value)
+      );
+
+    if (activeChart) {
+      activeChart.destroy();
+    }
+
+    activeChart = new Chart(
+      canvas.getContext('2d'),
+      {
+        type: 'line',
+
+        data: {
+          labels,
+
+          datasets: [
+            {
+              label:
+                'Daily Mean Flow (cfs)',
+
+              data: flows,
+
+              borderColor: '#2563eb',
+
+              backgroundColor:
+                'rgba(37,99,235,0.15)',
+
+              borderWidth: 1.5,
+
+              pointRadius:
+                days > 90 ? 0 : 2,
+
+              fill: true,
+
+              tension: 0.2
+            }
+          ]
+        },
+
+        options: {
+
+          responsive: true,
+
+          maintainAspectRatio: false,
+
+          plugins: {
+            legend: {
+              display: false
+            }
+          },
+
+          scales: {
+
+            x: {
+              ticks: {
+                maxTicksLimit: 6,
+                font: {
+                  size: 10
+                }
+              }
+            },
+
+            y: {
+              title: {
+                display: true,
+                text: 'cfs'
+              }
+            }
+          }
+        }
+      }
+    );
+
+  } catch (err) {
+
+    console.error(
+      "Error loading hydrograph:",
+      err
+    );
+  }
 }
 
 function getDistanceMiles(
-    lat1,
-    lon1,
-    lat2,
-    lon2
-){
+  lat1,
+  lon1,
+  lat2,
+  lon2
+) {
 
-    const R = 3958.8;
+  const R = 3958.8;
 
-    const dLat =
-        (lat2-lat1)*Math.PI/180;
+  const dLat =
+    (lat2 - lat1) *
+    Math.PI / 180;
 
-    const dLon =
-        (lon2-lon1)*Math.PI/180;
+  const dLon =
+    (lon2 - lon1) *
+    Math.PI / 180;
 
-    const a =
-        Math.sin(dLat/2)**2 +
-        Math.cos(lat1*Math.PI/180) *
-        Math.cos(lat2*Math.PI/180) *
-        Math.sin(dLon/2)**2;
+  const a =
+    Math.sin(dLat / 2) *
+    Math.sin(dLat / 2) +
 
-    return R * 2 *
-        Math.atan2(
-            Math.sqrt(a),
-            Math.sqrt(1-a)
-        );
+    Math.cos(
+      lat1 * Math.PI / 180
+    ) *
+
+    Math.cos(
+      lat2 * Math.PI / 180
+    ) *
+
+    Math.sin(dLon / 2) *
+    Math.sin(dLon / 2);
+
+  return (
+    R *
+    2 *
+    Math.atan2(
+      Math.sqrt(a),
+      Math.sqrt(1 - a)
+    )
+  );
 }
 
 </script>
